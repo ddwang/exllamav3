@@ -84,3 +84,17 @@ int exl3_mgemm
     const c10::optional<at::Tensor>& had_src_list = {},
     int num_had_src = 0
 );
+
+#if !defined(USE_ROCM)
+at::Tensor exl3_inkling2_prefill
+(
+    const at::Tensor& input,
+    const at::Tensor& tile_ids,
+    const at::Tensor& gate_weights,
+    const at::Tensor& gate_suh,
+    const at::Tensor& gate_svh,
+    const at::Tensor& down_weights,
+    const at::Tensor& down_suh,
+    const at::Tensor& down_svh
+);
+#endif

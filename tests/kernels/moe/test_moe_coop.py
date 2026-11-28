@@ -4,10 +4,14 @@ mixed K across projections, per-expert biases, all activations (gated and gatele
 expert-range masking, shared-expert merge (gated and plain), fp32 gate/up scratch, and bit-reproducibility, against
 a torch reference through the dense reconstruct path (testlib.moe.exl3_linear_ref, testlib.exl3.act_ref).
 """
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.modules.arch_specific.inkling2 import Inkling2Block
+from exllamav3.modules.arch_specific.inkling2_ops import prefill_expert_activation
 from testlib.exl3 import CODEBOOKS, act_ref, rand_scale, rand_trellis
 from testlib.moe import exl3_linear_ref, ptr_table
 
@@ -32,6 +36,68 @@ class Proj:
         if self.bias is not None:
             y = y + self.bias[e].float()
         return y
+
+
+def test_inkling2_grouped_prefill(device):
+    gen = torch.Generator().manual_seed(131)
+    width, tokens, count = 256, 267, 5
+    gate_up = Proj(width, 2 * width, 4, 2, False, gen, count, device)
+    down = Proj(width, width, 4, 2, False, gen, count, device)
+    block = Inkling2Block.__new__(Inkling2Block)
+    block.config = SimpleNamespace(num_experts = count, gate_cap = 4.0, up_cap = 25.0)
+    block.dtype = torch.bfloat16
+    block.expert_matrices = tuple(
+        SimpleNamespace(ptrs_trellis = proj.tabs[0], ptrs_suh = proj.tabs[1], ptrs_svh = proj.tabs[2],
+                        in_features = width, out_features = out, K = proj.K, mcg = False, mul1 = True)
+        for proj, out in ((gate_up, 2 * width), (down, width))
+    )
+    inputs = (torch.randn(tokens, width, generator = gen) * 0.05).to(device, torch.bfloat16)
+    # Experts 2 and 4 are empty, and all active experts span partial tiles.
+    experts = torch.tensor([[3, 0]] * 193 + [[1, 0]] * 74, device = device)
+    weights = torch.rand((tokens, 2), generator = gen).to(device)
+    expected = torch.zeros_like(inputs, dtype = torch.float32)
+    for expert in (0, 1, 3):
+        row, slot = torch.where(experts == expert)
+        gate, up = gate_up.ref(inputs[row].half(), expert).half().chunk(2, dim = -1)
+        activated = block.expert_activation(gate, up).half()
+        values = down.ref(activated, expert).half().bfloat16().float()
+        expected[row] += values * weights[row, slot, None]
+    actual = block.expert_prefill(inputs, experts, weights)
+    error = (actual.float() - expected.bfloat16().float()).abs().max()
+    assert error <= 0.008 * expected.abs().max()
+    suffix = block.expert_prefill(inputs[:153], experts[:153], weights[:153])
+    error = (suffix.float() - expected[:153].bfloat16().float()).abs().max()
+    assert error <= 0.008 * expected[:153].abs().max()
+    verified = block.expert_verify(inputs[:5], experts[:5], weights[:5])
+    error = (verified.float() - expected[:5].bfloat16().float()).abs().max()
+    assert error <= 0.008 * expected[:5].abs().max()
+
+
+@pytest.mark.cuda_only
+def test_inkling2_ada_prefill_reuses_shared_memory_exactly(device):
+    if not hasattr(ext, "exl3_inkling2_prefill") or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("requires the Inkling 2 Ada prefill kernel")
+    gen = torch.Generator().manual_seed(172)
+    hidden, intermediate, rows, tiles = 2304, 1152, 32, 128
+    gate = Proj(hidden, 2 * intermediate, 4, 2, False, gen, 2, device)
+    down = Proj(intermediate, hidden, 4, 2, False, gen, 2, device)
+    x = (torch.randn(tiles, rows, hidden, generator = gen) * 0.05).to(device, torch.half)
+    experts = torch.arange(tiles, device = device) % 2
+    experts[::7] = -1
+
+    def project(x, projection, width):
+        result = torch.empty((tiles, rows, width), dtype = torch.half, device = device)
+        weights, suh, svh = projection.tabs
+        ext.exl3_mgemm(x, weights, result, suh, torch.empty_like(x), svh, experts.unsqueeze(0),
+                      None, 4, 5, False, True, -1, -1, 0)
+        return result
+
+    activation = prefill_expert_activation(project(x, gate, 2 * intermediate), experts, 4.0, 25.0)
+    valid = experts >= 0
+    expected = project(activation, down, hidden)[valid]
+    for _ in range(8):
+        result = ext.exl3_inkling2_prefill(x, experts, *gate.tabs, *down.tabs)
+        torch.testing.assert_close(expected, result[valid], atol = 0, rtol = 0)
 
 
 def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0,
@@ -130,6 +196,43 @@ def test_mixed_k(device):
     run_case(device, 1, 3, 3, 5, 1)
     run_case(device, 2, 8, 8, 4, 2)
     run_case(device, 18, 2, 2, 7, 0)
+
+
+def test_packed_gate_up_swiglu_softcap(device):
+    if not hasattr(ext, "exl3_moe_coop_inkling2"):
+        pytest.skip("Requires extension built with Inkling 2 cooperative experts")
+    gen = torch.Generator().manual_seed(50)
+    hidden, intermediate = 384, 256
+    packed = Proj(hidden, 2 * intermediate, 4, 2, False, gen, 3, device)
+    down = Proj(intermediate, hidden, 5, 2, False, gen, 3, device)
+    x = (torch.randn((1, hidden), generator = gen) * 0.5).half().to(device)
+    experts = torch.tensor([[2, 0, 1]], device = device)
+    routing = torch.tensor([[1.2345, 0.0, 0.6789]], dtype = torch.float, device = device)
+    expected = torch.zeros_like(x, dtype = torch.float)
+    for index, expert in enumerate((2, 0, 1)):
+        g, u = packed.ref(x, expert).chunk(2, dim = -1)
+        a = (4 * (g / 4).tanh()) * g.sigmoid() * (25 * (u / 25).tanh())
+        expected += down.ref(a.half(), expert).bfloat16().float() * routing[0, index]
+
+    slots = experts.numel() * 4
+    had = torch.empty((slots, hidden), device = device, dtype = torch.half)
+    gate = torch.empty((slots, intermediate), device = device, dtype = torch.float)
+    up = torch.empty_like(gate)
+    active = torch.empty_like(gate, dtype = torch.half)
+    scratch = torch.empty_like(had, dtype = torch.float)
+    ctr = torch.zeros((slots * (intermediate // 128 + 2) + hidden // 128 + 3,),
+                      device = device, dtype = torch.int32)
+    out = torch.empty_like(expected)
+
+    def run():
+        ext.exl3_moe_coop_inkling2(x, experts, routing, *packed.tabs, *down.tabs, 4, 5, False, True,
+                                  4.0, 25.0, had, gate, up, active, scratch, ctr, out)
+        return out.clone()
+
+    actual = run()
+    torch.testing.assert_close(run(), actual, atol = 0, rtol = 0)
+    error = (actual - expected).abs().max()
+    assert error <= 0.008 * expected.abs().max()
 
 
 @pytest.mark.parametrize("act", ["silu", "gelu", "relu2", "swiglu_oai"])

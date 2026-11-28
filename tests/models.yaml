@@ -18,6 +18,10 @@
 
 models:
 
+  inkling2-mini-hf:
+    path: inkling2-mini/hf
+    tags: [hf_reference, inkling2]
+
   dense:
     path: qwen3-0.6b/exl3/4.0bpw
     tags: [dense, attention, small]

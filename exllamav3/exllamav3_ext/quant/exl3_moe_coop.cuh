@@ -13,6 +13,7 @@
 #define MOE_COOP_ACT_GELU 1
 #define MOE_COOP_ACT_RELU2 2
 #define MOE_COOP_ACT_SILU_OAI 3
+#define MOE_COOP_ACT_SWIGLU_SOFTCAP 4
 
 #define MOE_COOP_THREADS 512
 #define MOE_COOP_WNT 2                  // adjacent 16-column tiles per warp (32-column groups per block)
@@ -24,12 +25,13 @@ struct MoeCoopParams
     const half* x;              // (bsz, H), row stride x_stride
     int x_stride;
     const int64_t* sel;         // (bsz, topk) global expert indices
-    const half* rw;             // (bsz, topk) routing weights
+    const void* rw;             // (bsz, topk) routing weights, float for SWIGLU_SOFTCAP
     int bsz;
     int topk;
     int H;                      // x width (the experts' input width before padding)
     int Hi;                     // gate/up in_features, padded (multiple of 128)
     int I;                      // intermediate width, padded (multiple of 128)
+    int gu_stride;              // gate/up trellis width, 2 * I for packed W13
     int Ho;                     // down out_features, padded (multiple of 128)
     int H_out;                  // output width (<= Ho)
     int min_expert;             // -1: no expert-range filtering; else sel in [min, max) is local
@@ -44,6 +46,7 @@ struct MoeCoopParams
     const int64_t* d_bias;
     int act;                    // MOE_COOP_ACT_*
     float act_limit;
+    float act_up_limit;
     bool gated;                 // false: no gate projection, activation is relu(u) * u
 
     // Scratch (leading dim >= bsz * topk)
@@ -149,6 +152,17 @@ void exl3_moe_coop
     at::Tensor& out,
     const c10::optional<at::Tensor>& sh_out,
     const c10::optional<at::Tensor>& sh_gate_w
+);
+
+// Inkling stores both projections as one trellis with all gate columns first.
+void exl3_moe_coop_inkling2
+(
+    const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
+    const at::Tensor& w13_trellis, const at::Tensor& w13_suh, const at::Tensor& w13_svh,
+    const at::Tensor& w2_trellis, const at::Tensor& w2_suh, const at::Tensor& w2_svh,
+    float K13, float K2, bool mcg, bool mul1, float gate_cap, float up_cap,
+    at::Tensor& had, at::Tensor& gate, at::Tensor& up, at::Tensor& active,
+    at::Tensor& down, at::Tensor& ctr, at::Tensor& out
 );
 
 // Length of the int32 scratch for a module: completion counters + run table (slots_max =

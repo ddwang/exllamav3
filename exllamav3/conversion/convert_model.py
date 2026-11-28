@@ -23,11 +23,14 @@ from .moe_affinity import make_store as make_affinity_store, merge_stores as mer
     combine_down as combine_affinity_down, quantize_gate_up as quantize_affinity_gate_up
 from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy, HALF_RATES
 from ..loader.safetensors_alt import save_file, safe_open
+from ..architecture.inkling2 import Inkling2LoopModel
+from .inkling2 import Inkling2Calibration
 import os, shutil
 import json
 import threading
 from pathlib import Path
 from collections import deque
+from contextlib import nullcontext
 import re
 
 col_default = "\u001b[0m"
@@ -1029,6 +1032,7 @@ def capture_module_serial(
     capture_qmaps = None,
     ref_pass = True,
     aff_store = None,
+    extra_inputs = (),
 ):
     """Single-device Hessian capture over all calibration rows; see capture_module_parallel"""
     capture_H = {}
@@ -1059,6 +1063,10 @@ def capture_module_serial(
             rs = module.prepare_for_device(state[i], params)
             rs = module.forward(rs, params)
             put_preserve(i, params)
+            for instance, reader in extra_inputs:
+                visit_params = {**params, "layer_instance": instance, "inkling2_eager_attention": False}
+                visit_input = module.prepare_for_device(reader.get_tensor(str(i)), visit_params)
+                module.forward(visit_input, visit_params)
             if ref_pass and i < num_ref_states:
                 if model.calibration_all_experts:
                     # Do not activate all experts for reference state, for error measurement
@@ -1495,8 +1503,11 @@ def main(args, job_state):
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
     # is a plain sum over token batches, so shards merge exactly.
+    loop_calib = (Inkling2Calibration(model, device, args["work_dir"])
+                  if state is not None and isinstance(model, Inkling2LoopModel) else None)
     parallel_calib = (
         state is not None and
+        loop_calib is None and
         len(devices) > 1
     )
     replica_models = [Model.from_config(config) for _ in devices[1:]] if parallel_calib else []
@@ -1526,6 +1537,13 @@ def main(args, job_state):
         if args["max_module"] is not None and idx > args["max_module"]:
             print(" !! --max_module reached, stopping job")
             sys.exit()
+
+        if loop_calib and idx == loop_calib.start:
+            loop_calib.prepare(state, bad_rows)
+            check_bad_rows(bad_rows, len(state))
+        if loop_calib and idx == loop_calib.end:
+            loop_calib.advance_quantized(state, bad_rows)
+            check_bad_rows(bad_rows, len(state))
 
         # Collect output tensors
         q_tensors = {}
@@ -1588,8 +1606,9 @@ def main(args, job_state):
                     # after the capture (see moe_affinity.py)
                     aff_stores = None
                     if moe_aff_eps is not None:
+                        visits = (model.config.num_passes if loop_calib and loop_calib.start <= idx < loop_calib.end else 1)
                         aff_stores = [
-                            make_affinity_store(moe_aff_eps, args["moe_affinity_rows"], cal_tokens, seed = idx * 256 + d)
+                            make_affinity_store(moe_aff_eps, args["moe_affinity_rows"], cal_tokens * visits, seed = idx * 256 + d)
                             for d in range(len(calib_devices))
                         ]
                     for pass_idx, pass_qmaps in enumerate(passes):
@@ -1614,21 +1633,13 @@ def main(args, job_state):
                                 aff_stores,
                             )
                         else:
-                            pass_H, pass_sens, pass_ref = capture_module_serial(
-                                model,
-                                module,
-                                state,
-                                original_input_ids,
-                                get_preserve,
-                                put_preserve,
-                                slicing,
-                                current_slice,
-                                title,
-                                bad_rows,
-                                pass_qmaps,
-                                pass_idx == 0,
-                                aff_stores[0] if aff_stores else None,
-                            )
+                            visits = loop_calib.extra_inputs(idx) if loop_calib else nullcontext(())
+                            with visits as extra_inputs:
+                                pass_H, pass_sens, pass_ref = capture_module_serial(
+                                    model, module, state, original_input_ids, get_preserve, put_preserve,
+                                    slicing, current_slice, title, bad_rows, pass_qmaps, pass_idx == 0,
+                                    aff_stores[0] if aff_stores else None, extra_inputs,
+                                )
                         if aff_stores:
                             n_aff = combine_affinity_down(pass_H, moe_aff_eps)
                             if n_aff:
@@ -1926,6 +1937,8 @@ def main(args, job_state):
 
     # Compile model
     compile_model(args, model, config, tokenizer, mtp_model, vision_model)
+    if loop_calib:
+        loop_calib.cleanup()
 
     # All done
     print(" -- All done")

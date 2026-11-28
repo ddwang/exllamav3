@@ -214,6 +214,7 @@ MoeCoopParams exl3_moe_coop_prepare
     MoeCoopParams p = {};
     p.Hi = Hi;
     p.I = (int) gu_u.size(-1);
+    p.gu_stride = p.I;
     p.Ho = (int) d_out.size(-1);
     p.H_out = (int) out.size(-1);
     TORCH_CHECK(p.Hi % 128 == 0 && p.I % 128 == 0 && p.Ho % 128 == 0 && p.H_out <= p.Ho, "exl3_moe_coop: Hi/I/Ho shape");
@@ -314,7 +315,7 @@ void exl3_moe_coop_run
     p.H = (int) x.size(1);
     p.topk = (int) sel.size(-1);
     p.sel = (const int64_t*) sel.data_ptr();
-    p.rw = (const half*) rw.data_ptr();
+    p.rw = rw.data_ptr();
     const int slots = p.bsz * p.topk;
     TORCH_CHECK(p.H % 4 == 0 && p.H <= p.Hi, "exl3_moe_coop: H/Hi shape");
     TORCH_CHECK(slots <= p.slots_max && p.bsz <= p.rows_max, "exl3_moe_coop: batch exceeds the scratch");
@@ -379,4 +380,38 @@ void exl3_moe_coop
     p.min_expert = min_expert;
     p.max_expert = max_expert;
     exl3_moe_coop_run(p, K_gu, K_d, cb, x, sel, rw, sh_out);
+}
+
+void exl3_moe_coop_inkling2
+(
+    const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
+    const at::Tensor& w13_trellis, const at::Tensor& w13_suh, const at::Tensor& w13_svh,
+    const at::Tensor& w2_trellis, const at::Tensor& w2_suh, const at::Tensor& w2_svh,
+    float K13, float K2, bool mcg, bool mul1, float gate_cap, float up_cap,
+    at::Tensor& had, at::Tensor& gate, at::Tensor& up, at::Tensor& active,
+    at::Tensor& down, at::Tensor& ctr, at::Tensor& out
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(sel, kLong);
+    TORCH_CHECK_DTYPE(rw, kFloat);
+    TORCH_CHECK(x.dim() == 2 && x.size(0) == 1, "exl3_moe_coop_inkling2: expected a single input token");
+    TORCH_CHECK(sel.is_contiguous() && rw.is_contiguous() && sel.dim() == 2 && sel.size(0) == 1 &&
+                sel.sizes() == rw.sizes(), "exl3_moe_coop_inkling2: expected contiguous selection and weights");
+    TORCH_CHECK(gate_cap > 0 && up_cap > 0, "exl3_moe_coop_inkling2: softcap limits must be positive");
+    float K_gu, K_d;
+    int cb;
+    const auto none = c10::nullopt;
+    MoeCoopParams p = exl3_moe_coop_prepare
+    (
+        x.size(-1), w13_trellis, w13_suh, w13_svh, w13_trellis, w13_suh, w13_svh,
+        w2_trellis, w2_suh, w2_svh, none, none, none, K13, K13, K2, mcg, mul1,
+        MOE_COOP_ACT_SILU, gate_cap, true, had, had, gate, up, active, down, ctr, out, none,
+        K_gu, K_d, cb
+    );
+    p.gu_stride = 2 * p.I;
+    p.act = MOE_COOP_ACT_SWIGLU_SOFTCAP;
+    p.act_up_limit = up_cap;
+    p.min_expert = -1;
+    exl3_moe_coop_run(p, K_gu, K_d, cb, x, sel, rw, none);
 }

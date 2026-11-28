@@ -892,7 +892,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         head_bpw = 0
         head_numel = 0
         for module in self:
-            if module.key.endswith("lm_head"):
+            if module.key.endswith("lm_head") or (isinstance(module, Linear) and module.qbits_key == "head_bits"):
                 if module.device is not None:
                     head_bpw = get_tensor_size(module.get_tensors()) / module.weights_numel()
                 else:

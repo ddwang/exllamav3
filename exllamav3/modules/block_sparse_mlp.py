@@ -1130,14 +1130,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     # conversion/moe_affinity.py). Once per module when the capture runs in passes
                     pass_qmaps = params.get("capture_qmaps")
                     if pass_qmaps is None or self.ups[0].qmap in pass_qmaps:
-                        st = aff["layers"].setdefault(self.key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
-                        st["psum"] = st["psum"] + routed_w.sum(0)
-                        st["rows"] += bsz
-                        keep = (torch.rand(bsz, generator = aff["generator"]) < aff["frac"]).to(y.device)
-                        if keep.any():
-                            st["x"].append(y[keep].half().cpu())
-                            st["sel"].append(sel[keep].cpu())
-                            st["w"].append(w[keep].half().cpu())
+                        from ..conversion.moe_affinity import record_samples
+                        record_samples(aff, self.key, y, sel, w, routed_w)
         elif "capture_sens" in params and self.gated and self.routing_gate is not None:
             sens_weights = torch.zeros((bsz, self.num_experts), dtype = torch.float, device = y.device)
             sens_weights.scatter_(1, selected_experts, routing_weights.float())
