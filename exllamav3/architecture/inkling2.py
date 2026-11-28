@@ -188,7 +188,9 @@ class Inkling2DecodeGraph:
         device = torch.device(model.modules[0].device)
         self.input = torch.empty_like(x, device = device)
         self.position = torch.empty((1,), dtype = torch.int32, device = device)
-        self.pages = torch.zeros((1, state.cache.max_num_tokens // PAGE_SIZE),
+        # The generator pads its page table to a multiple of 16 pages, which can exceed the cache's page count.
+        # The padding columns are never read.
+        self.pages = torch.zeros((1, (state.cache.max_num_tokens // PAGE_SIZE + 15) // 16 * 16),
                                  dtype = params["block_table"].dtype, device = device)
         self._update(x, params["block_table"], state.position)
         capture_params = {"cache": state.cache, "recurrent_states": [state], "cache_seqlens": self.position,
