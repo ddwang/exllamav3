@@ -5,6 +5,7 @@
 // EXL3_GEMM_BASE_THREADS, SMEM_MAX and exl3_gemm_smem_bytes(), the shared definition of this kernel's
 // shared memory footprint
 #include "exl3_kernel_map.cuh"
+#include <type_traits>
 
 // On GA10x, HMMA with fp32 accumulation runs at half rate and dominates the m=1 (decode-bound) case.
 // Accumulate MMA results in fp16 instead and fold into the fp32 accumulators once per k-slice: ~14%
@@ -22,7 +23,7 @@
 // is the fused-MoE prefill shape (32 / 64 rows per tile): TILEBLOCKS_M row fragments share each
 // dequantized B fragment instead of re-running the whole B pipeline per 16 rows, with A
 // single-buffered so the row fragments fit alongside the prefetched B fragments.
-template<EXL3_GEMM_T_ARGS, bool shmem_out_had>
+template<EXL3_GEMM_T_ARGS, bool shmem_out_had, bool independent_columns = false, bool local_output = false>
 inline __device__
 void exl3_gemm_kernel_inner
 (
@@ -37,6 +38,9 @@ void exl3_gemm_kernel_inner
     int size_n_stride = 0     // full width of B and C when computing a column slice (0: = size_n)
 )
 {
+    static_assert(!independent_columns || shmem_out_had);
+    static_assert(!local_output || (independent_columns && !c_fp32));
+    using PreHad = std::conditional_t<independent_columns && !c_fp32, half, float>;
     const int TILEBLOCKS_M = TILESIZE_M / 16;
     if (size_n_stride == 0) size_n_stride = size_n;
     // Column blocks of the full-width B row: slices index B relative to their own column offset,
@@ -104,9 +108,10 @@ void exl3_gemm_kernel_inner
     int blocks_n = tiles_n * TILEBLOCKS_N;
 
     // Start and end index of current slice, must span at least one tile
-    int num_slices = gridDim.x;
-    int slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
-    int slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
+    const int num_slices = independent_columns ? 1 : gridDim.x;
+    const int slice_block = independent_columns ? 0 : blockIdx.x;
+    int slice_beg = tiles_k * tiles_n * slice_block / num_slices;
+    int slice_end = tiles_k * tiles_n * (slice_block + 1) / num_slices;
     int slice_len = slice_end - slice_beg;
     if (slice_len < 1) return;
 
@@ -214,7 +219,8 @@ void exl3_gemm_kernel_inner
     int slice2_iters = slice0_iters;
 
     int gl_c_stride_n = TILESIZE_N;
-    int gl_c_stride_m = TILESIZE_M * size_n_stride;
+    const int output_stride = local_output ? TILESIZE_N : size_n_stride;
+    int gl_c_stride_m = TILESIZE_M * output_stride;
 
     half* gl_c_ptr_16 = ((half*) C) + slice_m * gl_c_stride_m + slice2_n * gl_c_stride_n;
     float* gl_c_ptr_32 = ((float*) C) + slice_m * gl_c_stride_m + slice2_n * gl_c_stride_n;
@@ -539,6 +545,11 @@ void exl3_gemm_kernel_inner
     auto write_sum_tile_sh = [&]()
     {
         const int n0 = warp_id * FRAGS_N_PER_WARP;
+        auto convert = [](float v) -> PreHad
+        {
+            if constexpr (independent_columns && !c_fp32) return __float2half_rn(v);
+            else return v;
+        };
         if constexpr (TILEBLOCKS_M == 1)
         {
             const int r0 = lane_id / 4;
@@ -549,9 +560,9 @@ void exl3_gemm_kernel_inner
                 #pragma unroll
                 for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                 {
-                    float* c_ptr = ((float*) sh_c) + r0 * TILESIZE_N + (n0 + n) * 8 + c;
-                    *c_ptr++ = frag_c[0][n][0];
-                    *c_ptr++ = frag_c[0][n][1];
+                    auto* c_ptr = reinterpret_cast<PreHad*>(sh_c) + r0 * TILESIZE_N + (n0 + n) * 8 + c;
+                    *c_ptr++ = convert(frag_c[0][n][0]);
+                    *c_ptr++ = convert(frag_c[0][n][1]);
                 }
             }
             if (r1 < size_m)
@@ -560,9 +571,9 @@ void exl3_gemm_kernel_inner
                 #pragma unroll
                 for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                 {
-                    float* c_ptr = ((float*) sh_c) + r1 * TILESIZE_N + (n0 + n) * 8 + c;
-                    *c_ptr++ = frag_c[0][n][2];
-                    *c_ptr++ = frag_c[0][n][3];
+                    auto* c_ptr = reinterpret_cast<PreHad*>(sh_c) + r1 * TILESIZE_N + (n0 + n) * 8 + c;
+                    *c_ptr++ = convert(frag_c[0][n][2]);
+                    *c_ptr++ = convert(frag_c[0][n][3]);
                 }
             }
         }
@@ -579,9 +590,9 @@ void exl3_gemm_kernel_inner
                     #pragma unroll
                     for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                     {
-                        float* c_ptr = ((float*) sh_c) + r0 * TILESIZE_N + (n0 + n) * 8 + c;
-                        *c_ptr++ = frag_c[m][n][0];
-                        *c_ptr++ = frag_c[m][n][1];
+                        auto* c_ptr = reinterpret_cast<PreHad*>(sh_c) + r0 * TILESIZE_N + (n0 + n) * 8 + c;
+                        *c_ptr++ = convert(frag_c[m][n][0]);
+                        *c_ptr++ = convert(frag_c[m][n][1]);
                     }
                 }
                 if (r1 < size_m)
@@ -590,9 +601,9 @@ void exl3_gemm_kernel_inner
                     #pragma unroll
                     for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
                     {
-                        float* c_ptr = ((float*) sh_c) + r1 * TILESIZE_N + (n0 + n) * 8 + c;
-                        *c_ptr++ = frag_c[m][n][2];
-                        *c_ptr++ = frag_c[m][n][3];
+                        auto* c_ptr = reinterpret_cast<PreHad*>(sh_c) + r1 * TILESIZE_N + (n0 + n) * 8 + c;
+                        *c_ptr++ = convert(frag_c[m][n][2]);
+                        *c_ptr++ = convert(frag_c[m][n][3]);
                     }
                 }
             }
@@ -610,18 +621,21 @@ void exl3_gemm_kernel_inner
             int row = sh_warp / (TILESIZE_N / 128);
             if (row >= size_m) break;
 
-            const float* had_in = sh_c + row * TILESIZE_N + col * 128;
+            const auto* had_in = reinterpret_cast<const PreHad*>(sh_c) + row * TILESIZE_N + col * 128;
             const half* post_scale_c = post_scale + slice2_n * gl_c_stride_n + col * 128;
 
             if constexpr (c_fp32)
             {
-                float* had_out = gl_c_ptr_32 + row * size_n_stride + col * 128;
+                float* had_out = gl_c_ptr_32 + row * output_stride + col * 128;
                 had_ff_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
             }
             else
             {
-                half* had_out = gl_c_ptr_16 + row * size_n_stride + col * 128;
-                had_fh_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
+                half* had_out = gl_c_ptr_16 + row * output_stride + col * 128;
+                if constexpr (independent_columns)
+                    had_hf_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
+                else
+                    had_fh_r_128_inner<false, true>(had_in, had_out, post_scale_c, 0.088388347648f);
             }
         }
     };
@@ -842,9 +856,9 @@ void exl3_gemm_kernel_inner
         // free to proceed to the next column right away
         int lock_i = tiles_k - slice2_k - 1;
         int lock_d = slice2_k - slice2_k0 + 1;
-        int* lock = &locks[slice_m * blocks_n + slice2_n];
-
-        barrier_acquire(lock, lock_i);
+        // Independent column tiles still need the block barrier before reusing reduction scratch.
+        if constexpr (independent_columns) __syncthreads();
+        else barrier_acquire(&locks[slice_m * blocks_n + slice2_n], lock_i);
 
         bool first = lock_i == 0;
         bool last = lock_i + lock_d == tiles_k;
@@ -877,7 +891,8 @@ void exl3_gemm_kernel_inner
                 output_had_sh_gl();
         }
 
-        barrier_release(lock, lock_d, last);
+        if constexpr (independent_columns) __syncthreads();
+        else barrier_release(&locks[slice_m * blocks_n + slice2_n], lock_d, last);
 
         clear_frag_c();
     };

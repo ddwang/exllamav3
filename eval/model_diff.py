@@ -154,9 +154,11 @@ def main(args):
         states_b[b] = model_b.prepare_inputs(states_b[b], params_b[b])
 
     # Inference
-    for idx, (module_a, module_b) in enumerate(zip(model_a.modules, model_b.modules)):
-
+    for idx, (visit_a, visit_b) in enumerate(zip(model_a.fwd_modules, model_b.fwd_modules, strict = True)):
+        module_a, instance_a, _ = visit_a
+        module_b, instance_b, _ = visit_b
         logits_layer = module_a == model_a.modules[-1]
+        label = module_a.key if instance_a == 0 else f"{module_a.key} (visit {instance_a + 1})"
 
         # Load modules
         config_a.stc.begin_deferred_load()
@@ -193,16 +195,14 @@ def main(args):
             state_b = states_b[b]
             eval_ids = all_eval_ids[b]
 
-            params_a[b].update({"sim_kvq": sim_kvq})
-            params_a[b]["dev_cache"] = None
+            params_a[b].update(sim_kvq = sim_kvq, dev_cache = None, layer_instance = instance_a)
             # Modules may hand back a view of a shared g_tensor_cache workspace (e.g. the
             # hyperconnection head's collapsed state): both models on one device would alias the
             # same buffer and later transients would overwrite it, so the harness keeps its own copy
             state_a = module_a.prepare_for_device(state_a, params_a[b])
             state_a = module_a.forward(state_a, params_a[b]).clone()
 
-            params_b[b].update({})
-            params_b[b]["dev_cache"] = None
+            params_b[b].update(dev_cache = None, layer_instance = instance_b)
             state_b = module_b.prepare_for_device(state_b, params_b[b])
             state_b = module_b.forward(state_b, params_b[b]).clone()
 
@@ -293,7 +293,7 @@ def main(args):
             cos_error = cos_error_sum / args.rows
             sqnr_ = sqnr_sum / args.rows
             print(
-                f" -- {module_a.key:40}"
+                f" -- {label:40}"
                 f"   rfn_err: {rfn_error:.6f}"
                 f"   max_diff/norm: {max_diff:.6f}"
                 f"   sqnr: {sqnr_:9.6f}"

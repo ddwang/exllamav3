@@ -22,6 +22,7 @@
 // actual run count exit at once.
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include "../util.h"
 #include "../util.cuh"
 #include "../compat.cuh"
@@ -112,9 +113,19 @@ __device__ __forceinline__ float act_oai_swiglu(float g, float u, float limit)
 // Gated activation with the act_limit semantics of act_mul_kernel_*: gate lane activated, up lane
 // clamped symmetrically and the activated gate from above when a limit is set. Gateless experts
 // pass g = u, giving relu(u) * u = relu2(u) exactly
-__device__ __forceinline__ float act_gate(int act, bool gated, float g, float u, float limit)
+__device__ __forceinline__ float act_gate(int act, bool gated, float g, float u, float limit, float up_limit)
 {
     if (act == MOE_COOP_ACT_SILU_OAI) return act_oai_swiglu(g, u, limit);
+    if (act == MOE_COOP_ACT_SWIGLU_SOFTCAP)
+    {
+        // Match the half-precision projection outputs and nonlinear activation
+        // handed to the down projection by the unfused decode path.
+        g = __half2float(__float2half_rn(g));
+        u = __half2float(__float2half_rn(u));
+        float y = (limit * tanhf(g / limit)) / (1.0f + expf(-g));
+        y *= up_limit * tanhf(u / up_limit);
+        return __half2float(__float2half_rn(y));
+    }
     float x;
     if (!gated) x = fmaxf(0.0f, u);
     else if (act == MOE_COOP_ACT_SILU) x = act_silu(g);
@@ -126,6 +137,11 @@ __device__ __forceinline__ float act_gate(int act, bool gated, float g, float u,
         x = fminf(x, limit);
     }
     return x * u;
+}
+
+__device__ __forceinline__ float softcap_expert_output(float value)
+{
+    return __bfloat162float(__float2bfloat16_rn(__half2float(__float2half_rn(value))));
 }
 
 // 128-element Hadamard across the warp on 4 values per lane, same butterfly as had_*_r_128_inner
@@ -210,7 +226,7 @@ __device__ __forceinline__ SlotInfo slot_info(const MoeCoopParams& p, int s)
     SlotInfo si;
     si.row = s / p.topk;
     int64_t e = p.sel[s];
-    si.w = __half2float(p.rw[s]);
+    si.w = p.act == MOE_COOP_ACT_SWIGLU_SOFTCAP ? ((const float*) p.rw)[s] : __half2float(((const half*) p.rw)[s]);
     bool ok = si.w != 0.0f;
     if (p.min_expert >= 0)
     {
@@ -745,10 +761,15 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
 
     {
         const uint32_t* B32 = (const uint32_t*) (is_gate ? p.g_trellis : p.u_trellis)[local];
+        if (!is_gate && p.gu_stride != p.I)
+        {
+            constexpr int tile_words = HALF ? 4 * (2 * bits + 1) : 8 * bits;
+            B32 += (p.I / 16) * tile_words;
+        }
         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
-        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, sh_stage);
+        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.gu_stride / 16, group, sh_red, sh_stage);
     }
 
     for (int r = 0; r < nrows; ++r)
@@ -779,7 +800,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
             float u0, u1, u2, u3;
             load_sum(p.gu_u, u0, u1, u2, u3);
             had128(u0, u1, u2, u3, lane);
-            scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+            const int up_col = col + (p.gu_stride - p.I);
+            scale_h4(((const half*) p.u_svh[local]) + up_col, u0, u1, u2, u3);
             if (p.u_bias) add_h4(((const half*) p.u_bias[local]) + col, u0, u1, u2, u3);
 
             float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
@@ -791,10 +813,10 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
                 if (p.g_bias) add_h4(((const half*) p.g_bias[local]) + col, g0, g1, g2, g3);
             }
 
-            float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit);
-            float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit);
-            float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit);
-            float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit);
+            float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_up_limit);
+            float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit, p.act_up_limit);
+            float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit, p.act_up_limit);
+            float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit, p.act_up_limit);
 
             scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
             had128(a0, a1, a2, a3, lane);
@@ -916,6 +938,13 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
             had128(v0, v1, v2, v3, lane);
             scale_h4(((const half*) p.d_svh[sj.local]) + col, v0, v1, v2, v3);
             if (p.d_bias) add_h4(((const half*) p.d_bias[sj.local]) + col, v0, v1, v2, v3);
+            if (p.act == MOE_COOP_ACT_SWIGLU_SOFTCAP)
+            {
+                v0 = softcap_expert_output(v0);
+                v1 = softcap_expert_output(v1);
+                v2 = softcap_expert_output(v2);
+                v3 = softcap_expert_output(v3);
+            }
             o0 += sj.w * v0;
             o1 += sj.w * v1;
             o2 += sj.w * v2;

@@ -40,6 +40,18 @@ def make_store(eps: float, max_rows: int, total_rows: int, seed: int = 0):
     }
 
 
+def record_samples(store, key, inputs, selected, weights, routed_weights):
+    layer = store["layers"].setdefault(key, {"x": [], "sel": [], "w": [], "psum": 0.0, "rows": 0})
+    rows = inputs.shape[0]
+    layer["psum"] = layer["psum"] + routed_weights.sum(0)
+    layer["rows"] += rows
+    keep = (torch.rand(rows, generator = store["generator"]) < store["frac"]).to(inputs.device)
+    if keep.any():
+        layer["x"].append(inputs[keep].half().cpu())
+        layer["sel"].append(selected[keep].cpu())
+        layer["w"].append(weights[keep].half().cpu())
+
+
 def merge_stores(stores: list):
     """Merge the stores of a multi-device capture into the first one"""
     main = stores[0]
@@ -81,19 +93,26 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
     of linears with the given Hessians. Returns the linears not handled here.
     """
     from ..modules.block_sparse_mlp import BlockSparseMLP
+    from ..modules.arch_specific.inkling2 import Inkling2Block
     eps = store["eps"]
     done = set()
     for m in module:
-        if not isinstance(m, BlockSparseMLP) or m.key not in store["layers"] or not m.gated:
+        if m.key not in store["layers"]:
+            continue
+        if isinstance(m, BlockSparseMLP) and m.gated:
+            gate_up = zip(m.gates, m.ups)
+        elif isinstance(m, Inkling2Block):
+            gate_up = ((w13,) for w13, _ in m.experts)
+        else:
             continue
         st = store["layers"].pop(m.key)
         if not st["x"]:
             continue
         pending = {id(l) for l in linears}
-        experts = [(e, g, u) for e, (g, u) in enumerate(zip(m.gates, m.ups)) if id(g) in pending and id(u) in pending]
+        experts = [(i, group) for i, group in enumerate(gate_up) if all(id(l) in pending for l in group)]
         if not experts:
             continue
-        shared_qmap = experts[0][1].qmap
+        shared_qmap = experts[0][1][0].qmap
         shared = capture_H[shared_qmap]
         H_shared = shared["H"].to(device, torch.float)
         if shared.get("packed"):
@@ -112,7 +131,7 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
             local = {}
             sub = []
             saved = []
-            for e, g, u in batch:
+            for e, group in batch:
                 # rows routed to expert e and their routing weights
                 hit = (S == e)
                 rows = hit.any(dim = 1).nonzero().flatten()
@@ -126,13 +145,14 @@ def quantize_gate_up(module, linears: list, capture_H: dict, store: dict, quanti
                 qmap = f"{shared_qmap}.aff{e}"
                 # Swapped like the captured Hessians, so the quantization thread moves it to its own device
                 local[qmap] = {
-                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": g.key, "count": 1, "finalized": False,
+                    "H": H if exl3_quantize.NO_SWAP else H.cpu(), "H_swap_device": device, "first_key": group[0].key, "count": 1, "finalized": False,
                     "num_total": 0, "inf_nan": torch.zeros(2, dtype = torch.long, device = device), "device": device,
                 }
                 del B, H
-                saved += [(g, g.qmap), (u, u.qmap)]
-                g.qmap = u.qmap = qmap
-                sub += [g, u]
+                for linear in group:
+                    saved.append((linear, linear.qmap))
+                    linear.qmap = qmap
+                sub.extend(group)
             try:
                 quantize_fn(sub, local)
             finally:

@@ -246,13 +246,16 @@ class PackedSegment:
     starts at in the layer's (in, out) weight"""
 
     def __init__(self, packed: torch.Tensor, scale: torch.Tensor | None, fmt: int, col0: int = 0,
-                 src_transposed: bool = False, block: tuple[int, int] | None = None):
+                 src_transposed: bool = False, block: tuple[int, int] | None = None,
+                 precast_scale: float = 1.0, round_dtype: torch.dtype = torch.half):
         """block: (out features, in features) per scale entry; None divides the weight by the grid exactly. Given
         explicitly for formats with a fixed block whose last block may be partial (128 x 128 weight_scale_inv)"""
         self.packed = packed.contiguous()
         self.fmt = fmt
         self.col0 = col0
         self.src_transposed = src_transposed
+        self.precast_scale = precast_scale
+        self.round_dtype = round_dtype
         if scale is not None:
             scale = scale.contiguous()
             if scale.dtype != torch.uint8:
@@ -302,7 +305,9 @@ class PackedSegment:
             s_ = (self.scale.float() - 127.0).exp2() if self.scale.dtype == torch.uint8 else self.scale.float()
             s_ = s_.repeat_interleave(self.br, 0)[:rows].repeat_interleave(self.bc, 1)[:, :cols]
             w = w * s_
-        w = w.half()
+        if self.precast_scale != 1.0:
+            w = w * self.precast_scale
+        w = w.to(self.round_dtype).half()
         if global_scale != 1.0:
             w = (w.float() * global_scale).half()
         return w
@@ -371,14 +376,14 @@ class LinearFP16Packed(LinearFP16):
         whose pad rows/cols are already zero"""
         segments = self.segments if segments is None else segments
         dev = segments[0].packed.device
-        if dev.type == "cuda" and hasattr(ext, "dequant_blocks"):
-            for seg in segments:
+        cuda_dequant = dev.type == "cuda" and hasattr(ext, "dequant_blocks")
+        for seg in segments:
+            if cuda_dequant and seg.precast_scale == 1.0 and seg.round_dtype == torch.half:
                 ext.dequant_blocks(seg.packed.view(torch.uint8), seg.scale, out, seg.fmt, self.global_scale,
                                    seg.col0, seg.src_transposed, seg.br, seg.bc)
-            return out
-        for seg in segments:
-            w = seg.dequant_torch(self.global_scale).T       # (in, out) part
-            out[:w.shape[0], seg.col0:seg.col0 + w.shape[1]].copy_(w)
+            else:
+                w = seg.dequant_torch(self.global_scale).T
+                out[:w.shape[0], seg.col0:seg.col0 + w.shape[1]].copy_(w)
         return out
 
     @property
