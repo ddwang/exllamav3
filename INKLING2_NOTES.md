@@ -84,6 +84,18 @@ This is unresolved and blocks any submission.
   from the core architecture, cache, attention and conversion work.
 - Not rerun on the rebased code: 128K/256K benchmarks, quantized KL and perplexity gates, TabbyAPI.
 
+## Supporting material in this branch
+
+- `doc/inkling2/spec.md`: the original spec, with the architecture description, integration plan, milestones and
+  the milestone record. Its "Local acceptance commands" use `<reference-dir>` and `<repo>` placeholders.
+- `doc/inkling2/diagnostics/`: the scripts used for the measurements and the weight-corruption investigation above
+  (`corrupt.py` checks every stored tensor after each forward; `finger.py` and `diff_finger.py` fingerprint layer
+  outputs across processes; `factorial.py` is the eager/Triton by plain/reference comparison; `ab_triton.py` is
+  the speed comparison). They read `INKLING2_REF` for the folder holding the checkpoint and quantized models.
+- Not preserved: the HF checkpoint, the converted 3/4/5 bpw models, the golden dumps and the Python environments
+  (about 175 GB) were deleted, and the local TabbyAPI patch for Inkling tool-call parsing went with them. All
+  would have to be regenerated or rewritten.
+
 ## Reproducing
 
 Needs the HF checkpoint, a golden dump from `tests/tools/dump_inkling2_reference.py` in `tests/data/inkling2/`
