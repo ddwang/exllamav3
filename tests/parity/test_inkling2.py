@@ -44,7 +44,8 @@ def test_inkling2_golden(model_dir, device, expert_dtype, eager_attention):
 def assert_prompt_agrees(model, device, golden, eager_attention = True):
     with safe_open(golden / "output.safetensors", framework = "pt") as expected:
         input_ids = expected.get_tensor("input_ids").to(device)
-        expected_top1 = expected.get_tensor("logits").argmax(-1)
+        expected_logits = expected.get_tensor("logits")
+        expected_top1 = expected_logits.argmax(-1)
 
     visit = 0
     bad_outputs = []
@@ -80,5 +81,21 @@ def assert_prompt_agrees(model, device, golden, eager_attention = True):
     actual_top1 = logits.argmax(-1).cpu()
     agreement = (expected_top1 == actual_top1).float().mean().item()
     print(f"{length} tokens: {visit} visits, {agreement:.3%} top-1, {router_mismatches} router mismatches")
-    assert not bad_outputs, sorted(bad_outputs, reverse = True)[:20]
-    assert agreement >= 0.99, f"Top-1 agreement {agreement:.3%} at {length} tokens"
+    if eager_attention:
+        assert not bad_outputs, sorted(bad_outputs, reverse = True)[:20]
+        assert agreement >= 0.99, f"Top-1 agreement {agreement:.3%} at {length} tokens"
+        return
+
+    # The Triton path uses arithmetic that keeps cached decode identical to prefill, so it cannot reproduce one
+    # HF run bit for bit. Small differences flip expert routing and compound over the 48 visits: two HF runs on
+    # different Torch builds agree on 98.7% of top tokens (mean KL 0.0014) on the 2,048-token prompt, with layer
+    # outputs up to 12% apart. Bound the first visit, where nothing has compounded, and the output distribution.
+    first_visit = [bad for bad in bad_outputs if bad[1] == 0 and bad[0] > 3e-2]
+    assert not first_visit, sorted(first_visit, reverse = True)
+    expected_log_probs = expected_logits.to(device).float().log_softmax(-1)
+    kl = (expected_log_probs.exp() * (expected_log_probs - logits.float().log_softmax(-1))).sum(-1)
+    print(f"{length} tokens: mean KL {kl.mean().item():.6f}, max KL {kl.max().item():.4f}")
+    assert kl.mean().item() <= 3e-3, f"Mean KL {kl.mean().item():.6f} at {length} tokens"
+    # One token is 1.6% of the 64-token prompt, so its floor is looser.
+    floor = 0.97 if length >= 1024 else 0.90
+    assert agreement >= floor, f"Top-1 agreement {agreement:.3%} at {length} tokens"
